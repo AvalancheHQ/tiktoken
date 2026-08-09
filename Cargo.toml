@@ -24,3 +24,20 @@ fancy-regex = "0.17.0"
 regex = "1.10.3"
 rustc-hash = "2"
 bstr = "1.5.0"
+
+[profile.release]
+# Build the extension module without unwinding.
+#
+# The tokeniser's hot loop is the split regex, which allocates and grows several
+# short-lived `Vec`s per piece (`fancy_regex`'s VM state, its backtrack stack and
+# its save-undo log). With `panic = "unwind"` every one of those calls is an
+# `invoke` with a cleanup landing pad, which keeps the exception edges alive
+# through the whole loop and constrains how LLVM lays it out and inlines across
+# it. Dropping unwinding removes that scaffolding from the generated code.
+#
+# Tradeoff: a Rust panic now aborts the process instead of surfacing as a Python
+# `PanicException`. Panics here only signal states that cannot occur with the
+# encodings tiktoken ships (a vocabulary missing a single-byte token, or a
+# split pattern that exhausts the regex engine's backtrack limit); both are
+# reachable only through a caller-supplied `Encoding`.
+panic = "abort"
