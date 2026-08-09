@@ -168,8 +168,18 @@ impl CoreBPE {
         // overlap here.
         if let Ok(list) = tokens.downcast::<PyList>() {
             // Resolve every token to its byte slice and accumulate total length.
-            let mut slices: Vec<&[u8]> = Vec::with_capacity(list.len());
+            //
+            // The resolved slices are stored through the vector's reserved
+            // spare capacity rather than with `push`. `push` reloads the
+            // vector's capacity, compares it against the length and stores the
+            // new length back on *every* token; the reservation above already
+            // covers `capacity` items, so a single compare against that bound
+            // replaces all of it and the length is published once, at the end.
+            let capacity = list.len();
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(capacity);
             let mut total_len = 0usize;
+            let mut written = 0usize;
+            let dst = slices.as_mut_ptr();
             for item in list.iter() {
                 let token = read_rank(&item)?;
                 let token_bytes = self.token_bytes(token).ok_or_else(|| {
@@ -178,13 +188,44 @@ impl CoreBPE {
                     ))
                 })?;
                 total_len += token_bytes.len();
-                slices.push(token_bytes);
+                if written < capacity {
+                    // SAFETY: `written < capacity` and the allocation holds
+                    // `capacity` elements, so this writes inside the reserved
+                    // region. `set_len` below publishes exactly the elements
+                    // initialised here.
+                    unsafe { dst.add(written).write(token_bytes) };
+                    written += 1;
+                } else {
+                    // The list grew while we were walking it (only reachable
+                    // through `read_rank`'s fallback, which can run Python).
+                    // Fall back to the checked path for the extra items.
+                    unsafe { slices.set_len(written) };
+                    slices.push(token_bytes);
+                    written = slices.len();
+                }
             }
+            // SAFETY: the loop initialised the first `written` elements.
+            unsafe { slices.set_len(written) };
+
             // Copy the resolved bytes directly into the final buffer.
-            let bytes = PyBytes::new_with(py, total_len, |mut buf| {
+            //
+            // The destination is walked with a raw cursor instead of being
+            // re-sliced per token. `buf[..len]` and `buf[len..]` each carry a
+            // bounds check and rebuild a fat pointer for every token, which is
+            // pure bookkeeping here: `total_len` is by construction the exact
+            // sum of the slice lengths, so the cursor lands precisely on the
+            // end of the buffer after the last token.
+            let bytes = PyBytes::new_with(py, total_len, |buf| {
+                let mut cursor = buf.as_mut_ptr();
                 for s in &slices {
-                    buf[..s.len()].copy_from_slice(s);
-                    buf = &mut buf[s.len()..];
+                    // SAFETY: the slices' lengths sum to `total_len`, the
+                    // length of `buf`, so every write stays in bounds, and the
+                    // source slices are owned by `self` and cannot overlap the
+                    // freshly allocated destination.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(s.as_ptr(), cursor, s.len());
+                        cursor = cursor.add(s.len());
+                    }
                 }
                 Ok(())
             })?;
