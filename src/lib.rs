@@ -137,10 +137,29 @@ fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<R
     result
 }
 
-fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize, Rank)> {
+/// A part of a piece that is still being merged: the byte offset it starts at,
+/// and the rank of the pair it forms with the part that follows it
+/// (`Rank::MAX` when that pair is not a token).
+///
+/// Offsets are `u32` rather than `usize` so a part is 8 bytes instead of 16.
+/// The merge loop below walks and shifts this array once per merge, so halving
+/// its size halves the bytes moved by every deletion and the bytes touched by
+/// every rescan for the next merge.
+#[derive(Clone, Copy)]
+struct Part {
+    start: u32,
+    rank: Rank,
+}
+
+fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<Part> {
+    // Offsets are stored as `u32`; the callers below turn them back into slice
+    // indices. Pieces come from a regex split of a `&str`, so this only rules
+    // out pieces of 4 GiB or more.
+    assert!(piece.len() <= u32::MAX as usize);
+
     // This is a vector of (start, rank).
     // The rank is of the pair starting at position start.
-    let mut parts = Vec::with_capacity(piece.len() + 1);
+    let mut parts: Vec<Part> = Vec::with_capacity(piece.len() + 1);
 
     // Note that we hash bytes when indexing into `ranks`, not token pairs. As long as we train BPE
     // the way we currently do, this is equivalent. An easy way to break this would be to decouple
@@ -151,19 +170,28 @@ fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize,
         if rank < min_rank.0 {
             min_rank = (rank, i);
         }
-        parts.push((i, rank));
+        parts.push(Part {
+            start: i as u32,
+            rank,
+        });
     }
-    parts.push((piece.len() - 1, Rank::MAX));
-    parts.push((piece.len(), Rank::MAX));
+    parts.push(Part {
+        start: (piece.len() - 1) as u32,
+        rank: Rank::MAX,
+    });
+    parts.push(Part {
+        start: piece.len() as u32,
+        rank: Rank::MAX,
+    });
 
     let get_rank = {
         #[inline(always)]
-        |parts: &Vec<(usize, Rank)>, i: usize| {
+        |parts: &Vec<Part>, i: usize| {
             if (i + 3) < parts.len() {
                 // Similar to `piece[i..i + 2]` above. The +3 is because we haven't yet deleted
                 // parts[i + 1], see comment in the main loop.
                 *ranks
-                    .get(&piece[parts[i].0..parts[i + 3].0])
+                    .get(&piece[parts[i].start as usize..parts[i + 3].start as usize])
                     .unwrap_or(&Rank::MAX)
             } else {
                 Rank::MAX
@@ -180,15 +208,15 @@ fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize,
         // Update parts[i] and parts[i - 1] before removing parts[i + 1], since
         // `parts.remove(i + 1)` will thrash the cache.
         if i > 0 {
-            parts[i - 1].1 = get_rank(&parts, i - 1);
+            parts[i - 1].rank = get_rank(&parts, i - 1);
         }
-        parts[i].1 = get_rank(&parts, i);
+        parts[i].rank = get_rank(&parts, i);
         parts.remove(i + 1);
 
         min_rank = (Rank::MAX, usize::MAX);
-        for (i, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
-            if rank < min_rank.0 {
-                min_rank = (rank, i);
+        for (i, part) in parts[..parts.len() - 1].iter().enumerate() {
+            if part.rank < min_rank.0 {
+                min_rank = (part.rank, i);
             }
         }
     }
@@ -204,7 +232,7 @@ pub fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>) -> Vec<Ran
     if piece_len < 100 {
         return _byte_pair_merge(ranks, piece)
             .windows(2)
-            .map(|part| ranks[&piece[part[0].0..part[1].0]])
+            .map(|part| ranks[&piece[part[0].start as usize..part[1].start as usize]])
             .collect();
     }
     _byte_pair_merge_large(ranks, piece)
@@ -214,7 +242,7 @@ pub fn byte_pair_split<'a>(piece: &'a [u8], ranks: &HashMap<Vec<u8>, Rank>) -> V
     assert!(piece.len() > 1);
     _byte_pair_merge(ranks, piece)
         .windows(2)
-        .map(|part| &piece[part[0].0..part[1].0])
+        .map(|part| &piece[part[0].start as usize..part[1].start as usize])
         .collect()
 }
 
