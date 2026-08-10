@@ -379,9 +379,15 @@ impl CoreBPE {
         // This is the core of the encoding logic; the other functions in here
         // just make things complicated :-)
         let regex = self._get_tl_regex();
+        // Take the haystack's bytes once. `Match::as_str()` re-slices the `&str`,
+        // and `str` indexing re-validates that both ends land on a UTF-8
+        // character boundary. A match's offsets come from searching this exact
+        // haystack, so they are boundaries by construction; slicing the bytes
+        // instead drops those two checks from every piece.
+        let text_bytes = text.as_bytes();
         let mut ret = vec![];
         for mat in regex.find_iter(text) {
-            let piece = mat.unwrap().as_str().as_bytes();
+            let piece = &text_bytes[mat.unwrap().range()];
             match self.encoder.get(piece) {
                 Some(token) => ret.push(*token),
                 None => ret.extend(&byte_pair_encode(piece, &self.encoder)),
@@ -420,7 +426,11 @@ impl CoreBPE {
             let end = next_special.map_or(text.len(), |m| m.start());
 
             // Okay, here we go, compare this logic to encode_ordinary
-            for mat_res in regex.find_iter(&text[start..end]) {
+            let haystack = &text[start..end];
+            // See `encode_ordinary`: index the haystack's bytes so each piece
+            // does not re-validate its UTF-8 character boundaries.
+            let haystack_bytes = haystack.as_bytes();
+            for mat_res in regex.find_iter(haystack) {
                 let mat = match mat_res {
                     Ok(m) => m,
                     Err(e) => {
@@ -430,7 +440,7 @@ impl CoreBPE {
                     }
                 };
 
-                let piece = mat.as_str().as_bytes();
+                let piece = &haystack_bytes[mat.range()];
                 if let Some(token) = self.encoder.get(piece) {
                     last_piece_token_len = 1;
                     ret.push(*token);
