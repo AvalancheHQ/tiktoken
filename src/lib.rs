@@ -315,6 +315,65 @@ impl std::error::Error for EncodeError {}
 
 const MAX_NUM_THREADS: usize = 128;
 
+// `fancy_regex` runs a top-level alternative on its backtracking VM unless the
+// alternative is "easy" (look-around free and atomic-group free), in which case
+// it hands the whole subexpression to a single `regex-automata` delegate. Both
+// split patterns tiktoken ships defeat that: they mark *every* quantifier of
+// their look-around-free alternatives possessive (`\p{L}++`,
+// `[^\r\n\p{L}\p{N}]?+`, `\p{N}{1,3}+`, `[\r\n]*+`, `\s++`), and a possessive
+// quantifier is an atomic group. Each alternative therefore compiles to
+// `BeginAtomic`/`Delegate`/`EndAtomic` triples — one automaton search *per
+// quantifier*, with a save/restore frame around each — and the VM pays that for
+// every piece the tokeniser produces. Profiling `test_encode_ordinary[large-*]`
+// put ~85% of the benchmark under `fancy_regex::Regex::find_from_pos`.
+//
+// The rewrite below removes both sources of that overhead, without changing a
+// single match:
+//
+// 1. Possessive -> greedy. The markers are redundant in these patterns because
+//    no backtrack into the quantifier can ever succeed:
+//      * `\p{L}++`, `\p{N}++`, `\p{N}{1,3}+`, `[\r\n]*+` and (in r50k)
+//        `[^\s\p{L}\p{N}]++` end their alternative, so nothing can ever ask them
+//        to give a character back.
+//      * `[^\r\n\p{L}\p{N}]?+` is followed by `\p{L}+`, and `[^\s\p{L}\p{N}]++`
+//        by `[\r\n]*`. In both cases the follower's character set is disjoint
+//        from the quantified set (`\p{L}` is excluded from the first class,
+//        `[\r\n]` is whitespace and so excluded from the second), so a
+//        given-back character can never be consumed by what follows.
+//      * `\s++$` can only give back inside a whitespace run, and a position
+//        inside a run is never the end of the text, so every backtrack fails the
+//        `$` anchor.
+//
+// 2. One delegate for the whole look-around-free run. With the markers gone,
+//    every alternative up to (but excluding) `\s+(?!\S)` is easy, so nesting
+//    them in one non-capturing group makes `fancy_regex` emit a *single*
+//    `Delegate`. `(?:A|B|C)|D` and `A|B|C|D` are the same ordered alternation,
+//    and the delegate resolves the inner alternation with `regex-automata`'s
+//    leftmost-first semantics — the same precedence the VM's branch order gives.
+//
+// The alternatives, their order and the `\s+(?!\S)` look-ahead are untouched, so
+// the pieces are identical. Any pattern that is not one of the two shipped ones
+// is compiled verbatim, exactly as before.
+const R50K_SPLIT_PATTERN: &str =
+    r"'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s";
+const R50K_SPLIT_PATTERN_GREEDY: &str =
+    r"(?:'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+$)|\s+(?!\S)|\s";
+
+const CL100K_SPLIT_PATTERN: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s";
+const CL100K_SPLIT_PATTERN_GREEDY: &str = r"(?:'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+$|\s*[\r\n])|\s+(?!\S)|\s";
+
+/// Returns the pattern `fancy_regex` should actually compile for `pattern`.
+///
+/// See the comment on `R50K_SPLIT_PATTERN` for why the rewrite is
+/// match-for-match equivalent. Unknown patterns are returned unchanged.
+fn delegable_split_pattern(pattern: &str) -> &str {
+    match pattern {
+        R50K_SPLIT_PATTERN => R50K_SPLIT_PATTERN_GREEDY,
+        CL100K_SPLIT_PATTERN => CL100K_SPLIT_PATTERN_GREEDY,
+        other => other,
+    }
+}
+
 #[cfg_attr(feature = "python", pyclass(frozen))]
 #[derive(Clone)]
 pub struct CoreBPE {
@@ -688,8 +747,9 @@ impl CoreBPE {
         // in a single mutex-guarded `Pool`, so cloned slots contend on that pool's slow path during
         // multi-threaded batch encoding. Compiling per slot gives each thread its own pool (fast,
         // lock-free path), paying the compile cost once at construction rather than on the hot path.
+        let split_pattern = delegable_split_pattern(pattern);
         let regex_tls = (0..MAX_NUM_THREADS)
-            .map(|_| Regex::new(pattern))
+            .map(|_| Regex::new(split_pattern))
             .collect::<Result<Vec<_>, _>>()?;
         let special_regex_tls = (0..MAX_NUM_THREADS)
             .map(|_| Regex::new(&special_pattern))
@@ -743,5 +803,54 @@ mod tests {
         let ranks = setup_ranks();
         let res = byte_pair_split(b"abab", &ranks);
         assert_eq!(res, vec![b"ab", b"ab"]);
+    }
+
+    #[test]
+    fn test_delegable_split_pattern_is_equivalent() {
+        use crate::{CL100K_SPLIT_PATTERN, R50K_SPLIT_PATTERN, delegable_split_pattern};
+
+        // A pattern the rewrite does not know about is compiled verbatim.
+        assert_eq!(delegable_split_pattern(r"\w+"), r"\w+");
+
+        let samples = [
+            "",
+            " ",
+            "  ",
+            "   ",
+            "\n",
+            "\r\n",
+            "\n\n  \n",
+            "hello world",
+            "Hello, World! 123",
+            "  leading and trailing   ",
+            "don't stop believin'",
+            "It's 12345678 o'clock, isn't it?",
+            "tabs\tand\t\tspaces \n\r\n mixed",
+            "ﬁne unicode: café, naïve, 日本語, Ελληνικά, 🙂🙂 ok",
+            "1234567890 987 65 4",
+            "a\n \nb",
+            "trailing whitespace \t \n",
+            "punctuation!!!???...---***",
+            "///\\\\\\|||",
+            "mixed42text99here",
+        ];
+
+        for pattern in [R50K_SPLIT_PATTERN, CL100K_SPLIT_PATTERN] {
+            let original = Regex::new(pattern).unwrap();
+            let rewritten = Regex::new(delegable_split_pattern(pattern)).unwrap();
+            assert_ne!(delegable_split_pattern(pattern), pattern);
+
+            for text in samples {
+                let a: Vec<&str> = original
+                    .find_iter(text)
+                    .map(|m| m.unwrap().as_str())
+                    .collect();
+                let b: Vec<&str> = rewritten
+                    .find_iter(text)
+                    .map(|m| m.unwrap().as_str())
+                    .collect();
+                assert_eq!(a, b, "split mismatch for {text:?} with {pattern:?}");
+            }
+        }
     }
 }
