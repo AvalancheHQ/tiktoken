@@ -156,10 +156,11 @@ impl CoreBPE {
     #[pyo3(name = "decode_bytes")]
     fn py_decode_bytes(&self, py: Python, tokens: &Bound<'_, PyAny>) -> Result<Py<PyBytes>, PyErr> {
         // Fast path for the common case where `tokens` is a concrete `list`:
-        // resolve every token to its byte slice, then copy those bytes exactly
-        // once, straight into the destination Python `bytes` object. Avoiding
-        // the intermediate `Vec<Rank>` and `Vec<u8>` (i.e. that single copy) is
-        // the win, not the traversal count — this still walks the tokens twice.
+        // stream every token's bytes straight into the destination Python
+        // `bytes` object in a single pass. The output object is allocated up
+        // front with a generous estimate, appended to in place, and trimmed to
+        // the exact length once the last token has been written, so the decode
+        // needs no side buffer and no second traversal of the tokens.
         //
         // Note: unlike the non-`list` path, this holds the GIL for the whole
         // decode because it reads Python list items throughout. That is the
@@ -167,9 +168,10 @@ impl CoreBPE {
         // `py.detach` does, so multi-threaded decoding on a GIL build won't
         // overlap here.
         if let Ok(list) = tokens.downcast::<PyList>() {
-            // Resolve every token to its byte slice and accumulate total length.
-            let mut slices: Vec<&[u8]> = Vec::with_capacity(list.len());
-            let mut total_len = 0usize;
+            // Vocabulary tokens are short (a handful of bytes), so eight bytes
+            // per token covers real text without ever growing the buffer; the
+            // grow path below keeps longer-than-expected input correct.
+            let mut out = BytesBuf::with_capacity(py, list.len().saturating_mul(8).max(64))?;
             for item in list.iter() {
                 let token = read_rank(&item)?;
                 let token_bytes = self.token_bytes(token).ok_or_else(|| {
@@ -177,18 +179,9 @@ impl CoreBPE {
                         "Invalid token for decoding: {token}"
                     ))
                 })?;
-                total_len += token_bytes.len();
-                slices.push(token_bytes);
+                out.extend_from_slice(py, token_bytes)?;
             }
-            // Copy the resolved bytes directly into the final buffer.
-            let bytes = PyBytes::new_with(py, total_len, |mut buf| {
-                for s in &slices {
-                    buf[..s.len()].copy_from_slice(s);
-                    buf = &mut buf[s.len()..];
-                }
-                Ok(())
-            })?;
-            return Ok(bytes.into());
+            return out.finish(py);
         }
 
         // Non-`list` inputs keep the original generic extraction path.
@@ -218,6 +211,138 @@ impl CoreBPE {
             .iter()
             .map(|x| PyBytes::new(py, x).into())
             .collect()
+    }
+}
+
+/// A Python `bytes` object being filled in place.
+///
+/// `decode_bytes` does not know the output length before it has resolved every
+/// token, so the alternative is either a second traversal of the token list or
+/// a side buffer that is copied into the final object. Instead this allocates
+/// an over-sized `bytes` (uninitialised, so there is no zero-fill), appends to
+/// it, and trims it to the exact length at the end — CPython's own idiom for
+/// building `bytes` of unknown length.
+struct BytesBuf {
+    /// Owned reference to the `bytes` under construction, null once finished
+    /// or after a failed resize (which frees the object).
+    obj: *mut pyo3::ffi::PyObject,
+    /// Cached `PyBytes_AS_STRING(obj)`, refreshed whenever `obj` is resized.
+    data: *mut u8,
+    len: usize,
+    capacity: usize,
+}
+
+impl BytesBuf {
+    fn with_capacity(py: Python<'_>, capacity: usize) -> PyResult<Self> {
+        // SAFETY: a null data pointer asks CPython for an uninitialised buffer
+        // of the given size, which is exactly what we want to fill ourselves.
+        let obj = unsafe {
+            pyo3::ffi::PyBytes_FromStringAndSize(
+                std::ptr::null(),
+                capacity as pyo3::ffi::Py_ssize_t,
+            )
+        };
+        if obj.is_null() {
+            return Err(Self::err(py));
+        }
+        // SAFETY: `obj` is a non-null `bytes` object we own.
+        let data = unsafe { pyo3::ffi::PyBytes_AS_STRING(obj) } as *mut u8;
+        Ok(Self {
+            obj,
+            data,
+            len: 0,
+            capacity,
+        })
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, py: Python<'_>, bytes: &[u8]) -> PyResult<()> {
+        let len = bytes.len();
+        if self.len + len > self.capacity {
+            self.grow(py, self.len + len)?;
+        }
+        // SAFETY: `data` points at `capacity` writable bytes, and the check
+        // above guarantees `len` more of them are available at `self.len`.
+        unsafe {
+            let src = bytes.as_ptr();
+            let dst = self.data.add(self.len);
+            // Vocabulary tokens are overwhelmingly a few bytes long, where a
+            // `memcpy` call costs more than the copy itself. Emit those as one
+            // or two fixed-width loads/stores (still reading only the token's
+            // own bytes) and keep `memcpy` for the rare long token.
+            match len {
+                0 => {}
+                1 => *dst = *src,
+                2..=3 => {
+                    // 2..=3 bytes: two overlapping 2-byte moves.
+                    let a = std::ptr::read_unaligned(src as *const u16);
+                    let b = std::ptr::read_unaligned(src.add(len - 2) as *const u16);
+                    std::ptr::write_unaligned(dst as *mut u16, a);
+                    std::ptr::write_unaligned(dst.add(len - 2) as *mut u16, b);
+                }
+                4..=8 => {
+                    // 4..=8 bytes: two overlapping 4-byte moves.
+                    let a = std::ptr::read_unaligned(src as *const u32);
+                    let b = std::ptr::read_unaligned(src.add(len - 4) as *const u32);
+                    std::ptr::write_unaligned(dst as *mut u32, a);
+                    std::ptr::write_unaligned(dst.add(len - 4) as *mut u32, b);
+                }
+                _ => std::ptr::copy_nonoverlapping(src, dst, len),
+            }
+        }
+        self.len += len;
+        Ok(())
+    }
+
+    #[cold]
+    fn grow(&mut self, py: Python<'_>, required: usize) -> PyResult<()> {
+        let capacity = required.max(self.capacity * 2);
+        self.resize(py, capacity)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
+    fn resize(&mut self, py: Python<'_>, size: usize) -> PyResult<()> {
+        // SAFETY: we hold the only reference to `obj`, which `_PyBytes_Resize`
+        // requires. On failure it frees the object and stores null, so we clear
+        // `obj` to avoid a double free in `Drop`.
+        unsafe {
+            let failed =
+                pyo3::ffi::_PyBytes_Resize(&mut self.obj, size as pyo3::ffi::Py_ssize_t) != 0;
+            if failed {
+                self.obj = std::ptr::null_mut();
+                return Err(Self::err(py));
+            }
+            self.data = pyo3::ffi::PyBytes_AS_STRING(self.obj) as *mut u8;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        if self.len != self.capacity {
+            self.resize(py, self.len)?;
+        }
+        let obj = std::mem::replace(&mut self.obj, std::ptr::null_mut());
+        // SAFETY: `obj` is a non-null owned reference to a `bytes` object, and
+        // clearing `self.obj` transfers that ownership out of the buffer.
+        Ok(unsafe { Bound::from_owned_ptr(py, obj).cast_into_unchecked::<PyBytes>() }.unbind())
+    }
+
+    fn err(py: Python<'_>) -> PyErr {
+        PyErr::take(py).unwrap_or_else(|| {
+            pyo3::exceptions::PyMemoryError::new_err("failed to allocate decode buffer")
+        })
+    }
+}
+
+impl Drop for BytesBuf {
+    fn drop(&mut self) {
+        if !self.obj.is_null() {
+            // SAFETY: `obj` is an owned reference and the GIL is held for the
+            // whole lifetime of a `BytesBuf` (it is only used inside a
+            // `#[pymethods]` body).
+            unsafe { pyo3::ffi::Py_DECREF(self.obj) };
+        }
     }
 }
 
