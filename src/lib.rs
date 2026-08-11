@@ -322,12 +322,16 @@ pub struct CoreBPE {
     special_tokens_encoder: HashMap<String, Rank>,
     decoder: HashMap<Rank, Vec<u8>>,
     special_tokens_decoder: HashMap<Rank, Vec<u8>>,
-    // Flat, rank-indexed view of every token's bytes (regular + special). Token
-    // ranks are dense (`0..=max_rank`), so decoding can resolve a token with a
-    // single bounds-checked slice index instead of hashing into `decoder` and
-    // then falling back to `special_tokens_decoder`. `decode` is the hottest
-    // consumer of this and is dominated by per-token lookups, so replacing the
-    // hash lookup with a direct index is a measurable win.
+    // Flat, rank-indexed view of the token bytes (regular + special) for the
+    // *gap-free* leading run of ranks, i.e. exactly `0..decoder_flat.len()`.
+    // `decode` is the hottest consumer of this and is dominated by per-token
+    // lookups, so it resolves a token with a single bounds-checked slice index
+    // instead of hashing into `decoder` and then `special_tokens_decoder`.
+    //
+    // Stopping the table at the first missing rank means every entry it holds
+    // is a real token, so the hot path needs no per-token validity test on top
+    // of the bounds check; ranks past the run (sparse vocabularies, and special
+    // tokens that don't continue it) are resolved from the hash maps instead.
     decoder_flat: Vec<Vec<u8>>,
     regex_tls: Vec<Regex>,
     special_regex_tls: Vec<Regex>,
@@ -352,15 +356,25 @@ impl CoreBPE {
     /// This is the single source of truth for the token lookup order used by
     /// every decode path (both the pure-Rust `decode_bytes` and the fused
     /// Python `list` fast path in `py.rs`), so they cannot diverge.
+    #[inline]
     pub(crate) fn token_bytes(&self, token: Rank) -> Option<&[u8]> {
-        // Ranks are dense, so `decoder_flat` covers every valid token with a
-        // direct index. Empty entries mark ranks with no token (there should be
-        // none for well-formed vocabularies, but we stay defensive), which we
-        // treat as a miss.
+        // `decoder_flat` holds no gaps, so an in-range index is always a real
+        // token: the bounds check is the only test the hot path pays.
         match self.decoder_flat.get(token as usize) {
-            Some(bytes) if !bytes.is_empty() => Some(bytes.as_slice()),
-            _ => None,
+            Some(bytes) => Some(bytes.as_slice()),
+            None => self.token_bytes_beyond_flat(token),
         }
+    }
+
+    /// Resolves the ranks that `decoder_flat` does not cover: special tokens
+    /// whose ranks don't continue the regular run, and any vocabulary with
+    /// holes in its rank space. Both are rare, so this stays out of line.
+    #[cold]
+    fn token_bytes_beyond_flat(&self, token: Rank) -> Option<&[u8]> {
+        self.decoder
+            .get(&token)
+            .or_else(|| self.special_tokens_decoder.get(&token))
+            .map(|bytes| bytes.as_slice())
     }
 
     /// Decodes tokens into a list of bytes.
@@ -659,24 +673,23 @@ impl CoreBPE {
             .map(|(k, v)| (*v, k.as_bytes().to_vec()))
             .collect();
 
-        // Build a flat, rank-indexed decode table. Token ranks are dense, so
-        // this lets the decode hot path resolve a token with a single indexed
-        // slice lookup instead of two hash lookups. Empty slots correspond to
-        // ranks with no token (none for well-formed vocabularies).
-        let max_rank = decoder
-            .keys()
-            .chain(special_tokens_decoder.keys())
-            .copied()
-            .max();
-        let decoder_flat: Vec<Vec<u8>> = match max_rank {
-            Some(max_rank) => {
-                let mut flat = vec![Vec::new(); max_rank as usize + 1];
-                for (&rank, bytes) in decoder.iter().chain(special_tokens_decoder.iter()) {
-                    flat[rank as usize] = bytes.clone();
-                }
-                flat
+        // Build a flat, rank-indexed decode table covering the leading run of
+        // ranks that has no holes, so the decode hot path resolves a token with
+        // a single indexed slice lookup instead of two hash lookups. Because
+        // the run stops at the first missing rank, every entry is a real token
+        // and the hot path needs no emptiness test to reject a hole.
+        let decoder_flat: Vec<Vec<u8>> = {
+            let lookup_rank = |rank: Rank| {
+                decoder
+                    .get(&rank)
+                    .or_else(|| special_tokens_decoder.get(&rank))
+            };
+            let mut flat = Vec::with_capacity(decoder.len() + special_tokens_decoder.len());
+            while let Some(bytes) = Rank::try_from(flat.len()).ok().and_then(lookup_rank) {
+                flat.push(bytes.clone());
             }
-            None => Vec::new(),
+            flat.shrink_to_fit();
+            flat
         };
 
         // Clone because I don't know how to tell Rust I'm not going to change the map
