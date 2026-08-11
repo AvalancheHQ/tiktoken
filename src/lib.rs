@@ -315,6 +315,54 @@ impl std::error::Error for EncodeError {}
 
 const MAX_NUM_THREADS: usize = 128;
 
+/// The split patterns tiktoken ships for the `r50k`/`p50k` (GPT-2/GPT-3) and
+/// `cl100k` (GPT-3.5/GPT-4) encodings.
+const R50K_PAT: &str =
+    r"'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s";
+const CL100K_PAT: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s";
+
+/// A leading-space word (`" the"`, `" and"`, …) is by far the most common piece
+/// natural text produces, but it is also one of the most expensive ones for
+/// `fancy_regex` to recognise, because it is only reached after the earlier
+/// alternatives have been tried and rejected.
+///
+/// `fancy_regex` compiles a *single-character literal* into an inline `Lit` VM
+/// instruction, but a *character class* into a delegated `regex-automata`
+/// search — a full engine call (pool checkout, `Input` setup, DFA start state)
+/// for what is a one-byte test. Dumping the compiled program for `CL100K_PAT`
+/// shows a leading-space word costing three delegated searches:
+///
+/// ```text
+/// Delegate("'(?:(?i:[sdmt])|…)")      // contraction branch, always fails here
+/// BeginAtomic Delegate("[^\r\n\p{L}\p{N}]?") EndAtomic   // matches the space
+/// BeginAtomic Delegate("\p{L}+")      EndAtomic          // matches the word
+/// ```
+///
+/// Giving that case its own literal-prefixed alternative at the front of the
+/// alternation collapses it to `Lit(" ")` plus a single `\p{L}+` search:
+///
+/// ```text
+/// Lit(" ")
+/// BeginAtomic Delegate("\p{L}+") EndAtomic
+/// ```
+///
+/// The alternative is a strict specialisation, so the split is unchanged:
+/// `' '` is in `[^\r\n\p{L}\p{N}]` and cannot start the contraction branch, so
+/// wherever the new branch matches, the original pattern matched exactly the
+/// same text via its letter alternative. Pieces that do not start with an ASCII
+/// space fail it on the inline `Lit` and fall through to the untouched pattern.
+const SPACE_WORD_ALT: &str = r" \p{L}++|";
+
+/// Returns the pattern to compile for `pattern`: the shipped split patterns get
+/// the leading-space fast alternative, everything else is compiled verbatim.
+fn split_pattern_to_compile(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if pattern == R50K_PAT || pattern == CL100K_PAT {
+        std::borrow::Cow::Owned(format!("{SPACE_WORD_ALT}{pattern}"))
+    } else {
+        std::borrow::Cow::Borrowed(pattern)
+    }
+}
+
 #[cfg_attr(feature = "python", pyclass(frozen))]
 #[derive(Clone)]
 pub struct CoreBPE {
@@ -688,8 +736,9 @@ impl CoreBPE {
         // in a single mutex-guarded `Pool`, so cloned slots contend on that pool's slow path during
         // multi-threaded batch encoding. Compiling per slot gives each thread its own pool (fast,
         // lock-free path), paying the compile cost once at construction rather than on the hot path.
+        let compiled_pattern = split_pattern_to_compile(pattern);
         let regex_tls = (0..MAX_NUM_THREADS)
-            .map(|_| Regex::new(pattern))
+            .map(|_| Regex::new(&compiled_pattern))
             .collect::<Result<Vec<_>, _>>()?;
         let special_regex_tls = (0..MAX_NUM_THREADS)
             .map(|_| Regex::new(&special_pattern))
@@ -743,5 +792,41 @@ mod tests {
         let ranks = setup_ranks();
         let res = byte_pair_split(b"abab", &ranks);
         assert_eq!(res, vec![b"ab", b"ab"]);
+    }
+
+    /// The leading-space fast alternative must not change how text is split.
+    #[test]
+    fn test_space_word_alt_preserves_splits() {
+        use crate::{CL100K_PAT, R50K_PAT, split_pattern_to_compile};
+
+        let samples = [
+            "The quick brown fox jumps over the lazy dog.",
+            "it's a test, isn't it? I'd say it'll work; we've seen 'em.",
+            "  double  spaces\n\nand\r\nnewlines\t",
+            "123 4,567.89 mixed 42abc ABC7",
+            " héllo wörld 日本語 🎉 Привет",
+            "'quoted' -dash (paren) [bracket] {brace}",
+            "trailing   ",
+            "",
+        ];
+
+        for pattern in [R50K_PAT, CL100K_PAT] {
+            let plain = Regex::new(pattern).unwrap();
+            let fast = Regex::new(&split_pattern_to_compile(pattern)).unwrap();
+            assert_ne!(split_pattern_to_compile(pattern), pattern);
+            for text in samples {
+                let expected: Vec<&str> =
+                    plain.find_iter(text).map(|m| m.unwrap().as_str()).collect();
+                let actual: Vec<&str> = fast.find_iter(text).map(|m| m.unwrap().as_str()).collect();
+                assert_eq!(expected, actual, "split differs for {text:?}");
+            }
+        }
+    }
+
+    /// Unknown patterns must be compiled verbatim.
+    #[test]
+    fn test_unknown_pattern_is_untouched() {
+        use crate::split_pattern_to_compile;
+        assert_eq!(split_pattern_to_compile(r"\w+"), r"\w+");
     }
 }
