@@ -156,10 +156,8 @@ impl CoreBPE {
     #[pyo3(name = "decode_bytes")]
     fn py_decode_bytes(&self, py: Python, tokens: &Bound<'_, PyAny>) -> Result<Py<PyBytes>, PyErr> {
         // Fast path for the common case where `tokens` is a concrete `list`:
-        // resolve every token to its byte slice, then copy those bytes exactly
-        // once, straight into the destination Python `bytes` object. Avoiding
-        // the intermediate `Vec<Rank>` and `Vec<u8>` (i.e. that single copy) is
-        // the win, not the traversal count — this still walks the tokens twice.
+        // walk it once, appending each token's bytes to a single growable
+        // buffer, and hand that buffer to CPython at the end.
         //
         // Note: unlike the non-`list` path, this holds the GIL for the whole
         // decode because it reads Python list items throughout. That is the
@@ -167,9 +165,19 @@ impl CoreBPE {
         // `py.detach` does, so multi-threaded decoding on a GIL build won't
         // overlap here.
         if let Ok(list) = tokens.downcast::<PyList>() {
-            // Resolve every token to its byte slice and accumulate total length.
-            let mut slices: Vec<&[u8]> = Vec::with_capacity(list.len());
-            let mut total_len = 0usize;
+            // A two-pass variant (resolve every token to a slice, sum the
+            // lengths, then copy) has to spill a 16-byte `(ptr, len)` pair per
+            // token and read it back — about four times the bytes it is trying
+            // to place — and it has to know the destination size up front, which
+            // means allocating the `bytes` object through pyo3's `new_with`, and
+            // that zero-fills a buffer we then overwrite completely. Filling one
+            // buffer and copying it into `bytes` moves far fewer bytes overall.
+            //
+            // Tokens average a little over four bytes on natural-language text,
+            // so five bytes per token plus a small constant sizes the buffer in
+            // one allocation for typical inputs; anything longer simply grows it
+            // the usual way.
+            let mut buf: Vec<u8> = Vec::with_capacity(list.len() * 5 + 64);
             for item in list.iter() {
                 let token = read_rank(&item)?;
                 let token_bytes = self.token_bytes(token).ok_or_else(|| {
@@ -177,18 +185,9 @@ impl CoreBPE {
                         "Invalid token for decoding: {token}"
                     ))
                 })?;
-                total_len += token_bytes.len();
-                slices.push(token_bytes);
+                buf.extend_from_slice(token_bytes);
             }
-            // Copy the resolved bytes directly into the final buffer.
-            let bytes = PyBytes::new_with(py, total_len, |mut buf| {
-                for s in &slices {
-                    buf[..s.len()].copy_from_slice(s);
-                    buf = &mut buf[s.len()..];
-                }
-                Ok(())
-            })?;
-            return Ok(bytes.into());
+            return Ok(PyBytes::new(py, &buf).into());
         }
 
         // Non-`list` inputs keep the original generic extraction path.
