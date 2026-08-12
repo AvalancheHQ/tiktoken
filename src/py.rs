@@ -27,24 +27,28 @@ impl CoreBPE {
     // ====================
 
     #[pyo3(name = "encode_ordinary")]
-    fn py_encode_ordinary(&self, py: Python, text: &str) -> Vec<Rank> {
-        py.detach(|| self.encode_ordinary(text))
+    fn py_encode_ordinary<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyList>> {
+        with_encode_buffer(|tokens| {
+            py.detach(|| self.encode_ordinary_into(text, tokens));
+            tokens_into_list(py, tokens)
+        })
     }
 
     #[pyo3(name = "encode")]
-    fn py_encode(
+    fn py_encode<'py>(
         &self,
-        py: Python,
+        py: Python<'py>,
         text: &str,
         allowed_special: HashSet<PyBackedStr>,
-    ) -> PyResult<Vec<Rank>> {
-        py.detach(|| {
-            let allowed_special: HashSet<&str> =
-                allowed_special.iter().map(|s| s.as_ref()).collect();
-            match self.encode(text, &allowed_special) {
-                Ok((tokens, _)) => Ok(tokens),
-                Err(e) => Err(PyErr::new::<exceptions::PyValueError, _>(e.message)),
-            }
+    ) -> PyResult<Bound<'py, PyList>> {
+        with_encode_buffer(|tokens| {
+            py.detach(|| {
+                let allowed_special: HashSet<&str> =
+                    allowed_special.iter().map(|s| s.as_ref()).collect();
+                self.encode_into(text, &allowed_special, tokens)
+            })
+            .map_err(|e| PyErr::new::<exceptions::PyValueError, _>(e.message))?;
+            tokens_into_list(py, tokens)
         })
     }
 
@@ -218,6 +222,64 @@ impl CoreBPE {
             .iter()
             .map(|x| PyBytes::new(py, x).into())
             .collect()
+    }
+}
+
+/// Reusable per-thread buffer holding the tokens of the encode call in flight.
+///
+/// The encode entry points return a Python `list`, so the tokens never need a
+/// `Vec` of their own: they are produced into this buffer and copied straight
+/// into the `list`. Reusing it means a steady-state encode allocates nothing
+/// for its output, instead of allocating (and repeatedly growing) one `Vec` per
+/// call. It is thread-local, so batch encoding across threads is unaffected.
+const ENCODE_BUFFER_KEEP: usize = 1 << 16;
+
+thread_local! {
+    static ENCODE_BUFFER: std::cell::RefCell<Vec<Rank>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with the (empty) per-thread encode buffer.
+fn with_encode_buffer<T>(f: impl FnOnce(&mut Vec<Rank>) -> PyResult<T>) -> PyResult<T> {
+    ENCODE_BUFFER.with(|cell| {
+        // A nested encode on the same thread (only reachable if Python code
+        // runs while we hold the buffer, which it cannot here) would find the
+        // buffer borrowed; fall back to a private one rather than panicking.
+        let Ok(mut borrowed) = cell.try_borrow_mut() else {
+            return f(&mut Vec::new());
+        };
+        borrowed.clear();
+        let result = f(&mut borrowed);
+        // Don't hold on to an unbounded amount of memory after a large encode.
+        if borrowed.capacity() > ENCODE_BUFFER_KEEP {
+            *borrowed = Vec::new();
+        }
+        result
+    })
+}
+
+/// Builds a Python `list[int]` holding `tokens`.
+///
+/// Equivalent to returning a `Vec<Rank>` and letting pyo3 convert it, but fills
+/// the pre-sized list in place through the CPython C-API, so no intermediate
+/// `Vec` and no per-item pyo3 conversion machinery is involved.
+fn tokens_into_list<'py>(py: Python<'py>, tokens: &[Rank]) -> PyResult<Bound<'py, PyList>> {
+    // SAFETY: we hold the GIL (we have a `Python` token). `PyList_New` returns
+    // a list whose items are all NULL; every slot is filled below before the
+    // list is handed out, and if we bail out early the list is dropped by
+    // `Bound`, whose deallocation tolerates the remaining NULL slots.
+    unsafe {
+        let ptr = pyo3::ffi::PyList_New(tokens.len() as pyo3::ffi::Py_ssize_t);
+        let list = Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked::<PyList>();
+        for (i, &token) in tokens.iter().enumerate() {
+            let item = pyo3::ffi::PyLong_FromUnsignedLong(token as std::os::raw::c_ulong);
+            if item.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // `PyList_SET_ITEM` steals the reference we just created.
+            pyo3::ffi::PyList_SET_ITEM(list.as_ptr(), i as pyo3::ffi::Py_ssize_t, item);
+        }
+        Ok(list)
     }
 }
 
