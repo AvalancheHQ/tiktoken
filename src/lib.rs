@@ -376,18 +376,35 @@ impl CoreBPE {
     }
 
     pub fn encode_ordinary(&self, text: &str) -> Vec<Rank> {
+        let mut ret = vec![];
+        self.encode_ordinary_into(text, &mut ret);
+        ret
+    }
+
+    /// Same as [`CoreBPE::encode_ordinary`], but appends into `ret` instead of
+    /// returning a fresh `Vec`.
+    ///
+    /// The Python entry points keep one buffer per thread and reuse it across
+    /// calls, so the tokens of an encode never need a `Vec` of their own: the
+    /// returned `list` is filled straight from this buffer.
+    pub fn encode_ordinary_into(&self, text: &str, ret: &mut Vec<Rank>) {
         // This is the core of the encoding logic; the other functions in here
         // just make things complicated :-)
+        //
+        // The tokens are accumulated in a local `Vec` (moved out of, and back
+        // into, the caller's buffer) rather than through `ret` directly, so the
+        // length and capacity stay in registers across the push loop instead of
+        // being reloaded through the caller's pointer on every piece.
+        let mut out = std::mem::take(ret);
         let regex = self._get_tl_regex();
-        let mut ret = vec![];
         for mat in regex.find_iter(text) {
             let piece = mat.unwrap().as_str().as_bytes();
             match self.encoder.get(piece) {
-                Some(token) => ret.push(*token),
-                None => ret.extend(&byte_pair_encode(piece, &self.encoder)),
+                Some(token) => out.push(*token),
+                None => out.extend(&byte_pair_encode(piece, &self.encoder)),
             }
         }
-        ret
+        *ret = out;
     }
 
     pub fn encode(
@@ -395,9 +412,24 @@ impl CoreBPE {
         text: &str,
         allowed_special: &HashSet<&str>,
     ) -> Result<(Vec<Rank>, usize), EncodeError> {
+        let mut ret = vec![];
+        let last_piece_token_len = self.encode_into(text, allowed_special, &mut ret)?;
+        Ok((ret, last_piece_token_len))
+    }
+
+    /// Same as [`CoreBPE::encode`], but appends into `ret` instead of returning
+    /// a fresh `Vec`. Returns `last_piece_token_len`.
+    pub fn encode_into(
+        &self,
+        text: &str,
+        allowed_special: &HashSet<&str>,
+        ret: &mut Vec<Rank>,
+    ) -> Result<usize, EncodeError> {
         let special_regex = self._get_tl_special_regex();
         let regex = self._get_tl_regex();
-        let mut ret = vec![];
+        // See `encode_ordinary_into`: accumulate in a local `Vec` and hand the
+        // buffer back to the caller on the way out.
+        let mut out = std::mem::take(ret);
 
         let mut start = 0;
         let mut last_piece_token_len = 0;
@@ -424,6 +456,7 @@ impl CoreBPE {
                 let mat = match mat_res {
                     Ok(m) => m,
                     Err(e) => {
+                        *ret = out;
                         return Err(EncodeError {
                             message: format!("Regex error while tokenizing: {e}"),
                         });
@@ -433,12 +466,12 @@ impl CoreBPE {
                 let piece = mat.as_str().as_bytes();
                 if let Some(token) = self.encoder.get(piece) {
                     last_piece_token_len = 1;
-                    ret.push(*token);
+                    out.push(*token);
                     continue;
                 }
                 let tokens = byte_pair_encode(piece, &self.encoder);
                 last_piece_token_len = tokens.len();
-                ret.extend(&tokens);
+                out.extend(&tokens);
             }
 
             match next_special {
@@ -446,7 +479,7 @@ impl CoreBPE {
                 Some(m) => {
                     let piece = m.as_str();
                     let token = self.special_tokens_encoder[piece];
-                    ret.push(token);
+                    out.push(token);
                     start = m.end();
                     last_piece_token_len = 0;
                 }
@@ -454,9 +487,10 @@ impl CoreBPE {
             }
         }
 
+        *ret = out;
         // last_piece_token_len is how many tokens came from the last regex split. This is used
         // for determining unstable tokens, since you can't merge across (stable) regex splits
-        Ok((ret, last_piece_token_len))
+        Ok(last_piece_token_len)
     }
 
     fn _increase_last_piece_token_len(
