@@ -156,10 +156,18 @@ impl CoreBPE {
     #[pyo3(name = "decode_bytes")]
     fn py_decode_bytes(&self, py: Python, tokens: &Bound<'_, PyAny>) -> Result<Py<PyBytes>, PyErr> {
         // Fast path for the common case where `tokens` is a concrete `list`:
-        // resolve every token to its byte slice, then copy those bytes exactly
-        // once, straight into the destination Python `bytes` object. Avoiding
-        // the intermediate `Vec<Rank>` and `Vec<u8>` (i.e. that single copy) is
-        // the win, not the traversal count — this still walks the tokens twice.
+        // append every token's bytes to a scratch buffer that is reused across
+        // calls on this thread, then hand the finished run of bytes to CPython
+        // in one go.
+        //
+        // The destination `bytes` object cannot be allocated before its final
+        // length is known, so writing into it directly forces two walks over the
+        // tokens (one to size, one to copy) plus an array of resolved slices to
+        // carry state between them — and `PyBytes::new_with` additionally
+        // zero-fills the whole object before we overwrite it. Building into a
+        // reused buffer removes all three: each token is looked up once, nothing
+        // is zeroed, and the buffer's capacity is already there after the first
+        // call, at the price of a single bulk copy into the `bytes` object.
         //
         // Note: unlike the non-`list` path, this holds the GIL for the whole
         // decode because it reads Python list items throughout. That is the
@@ -167,28 +175,39 @@ impl CoreBPE {
         // `py.detach` does, so multi-threaded decoding on a GIL build won't
         // overlap here.
         if let Ok(list) = tokens.downcast::<PyList>() {
-            // Resolve every token to its byte slice and accumulate total length.
-            let mut slices: Vec<&[u8]> = Vec::with_capacity(list.len());
-            let mut total_len = 0usize;
+            // Take the buffer out of its slot for the duration of the decode, so
+            // a re-entrant call (a token object with a `__index__` that decodes)
+            // simply gets a fresh buffer instead of hitting a borrow conflict.
+            let mut buf = DECODE_BUF.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+            buf.clear();
+            // Most tokens are a couple of bytes, so this is a close first guess;
+            // after the first call the capacity is already in place.
+            buf.reserve(list.len() * 2);
+
+            let mut result = Ok(());
             for item in list.iter() {
-                let token = read_rank(&item)?;
-                let token_bytes = self.token_bytes(token).ok_or_else(|| {
-                    pyo3::exceptions::PyKeyError::new_err(format!(
-                        "Invalid token for decoding: {token}"
-                    ))
-                })?;
-                total_len += token_bytes.len();
-                slices.push(token_bytes);
-            }
-            // Copy the resolved bytes directly into the final buffer.
-            let bytes = PyBytes::new_with(py, total_len, |mut buf| {
-                for s in &slices {
-                    buf[..s.len()].copy_from_slice(s);
-                    buf = &mut buf[s.len()..];
+                match read_rank(&item).and_then(|token| {
+                    self.token_bytes(token).ok_or_else(|| {
+                        pyo3::exceptions::PyKeyError::new_err(format!(
+                            "Invalid token for decoding: {token}"
+                        ))
+                    })
+                }) {
+                    Ok(token_bytes) => buf.extend_from_slice(token_bytes),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
                 }
-                Ok(())
-            })?;
-            return Ok(bytes.into());
+            }
+            let bytes = result.map(|()| PyBytes::new(py, &buf).into());
+
+            // Hand the buffer back for the next call, unless it grew big enough
+            // that keeping it around would be a meaningful amount of memory.
+            if buf.capacity() <= MAX_RETAINED_DECODE_BUF {
+                DECODE_BUF.with(|slot| *slot.borrow_mut() = buf);
+            }
+            return bytes;
         }
 
         // Non-`list` inputs keep the original generic extraction path.
@@ -219,6 +238,16 @@ impl CoreBPE {
             .map(|x| PyBytes::new(py, x).into())
             .collect()
     }
+}
+
+/// Upper bound on the capacity kept alive in [`DECODE_BUF`] between calls. Past
+/// this, the buffer is dropped rather than held for the lifetime of the thread.
+const MAX_RETAINED_DECODE_BUF: usize = 8 << 20;
+
+thread_local! {
+    /// Scratch buffer the `decode_bytes` fast path builds its output in, reused
+    /// across calls so the decode neither allocates nor zero-fills per call.
+    static DECODE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Read a token id from a Python object, reading a plain in-range `int` with a
