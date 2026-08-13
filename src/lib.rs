@@ -259,6 +259,223 @@ pub fn byte_pair_split<'a>(piece: &'a [u8], ranks: &HashMap<Vec<u8>, Rank>) -> V
 // The current implementation ends up doing a lot of hashing of bytes. In theory, this could be made
 // to be hashing of two-tuples of ints, which looks like it may also be a couple percent faster.
 
+/// Splits a regex pattern at its top-level `|`, i.e. at the `|`s that are not
+/// escaped, not inside a character class and not inside a group.
+///
+/// Returns `None` if the pattern is not well balanced, in which case we simply
+/// leave it alone (`fancy_regex` will report the error when compiling it).
+fn top_level_alternatives(pattern: &str) -> Option<Vec<&str>> {
+    let bytes = pattern.as_bytes();
+    let mut alternatives = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1, // skip the escaped byte, whatever it is
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => depth += 1,
+            b')' if !in_class => depth = depth.checked_sub(1)?,
+            b'|' if !in_class && depth == 0 => {
+                alternatives.push(&pattern[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || in_class {
+        return None;
+    }
+    alternatives.push(&pattern[start..]);
+    Some(alternatives)
+}
+
+/// Drops the possessive markers (`?+`, `*+`, `++`, `{m,n}+`) from an
+/// alternative, turning its possessive quantifiers into greedy ones.
+///
+/// Only markers outside character classes are touched, and a `+` after `}` is
+/// only treated as a marker when the braces really are a repetition (`{m}`,
+/// `{m,}` or `{m,n}`) rather than a literal `}`.
+fn strip_possessive_markers(alternative: &str) -> String {
+    let bytes = alternative.as_bytes();
+    // Only ASCII bytes are inspected; any other byte (a UTF-8 continuation
+    // byte, say) is copied through untouched, so the result stays valid UTF-8.
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut in_class = false;
+    let mut quantified = false; // the previous byte closed a quantifier
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            out.push(b);
+            if let Some(&escaped) = bytes.get(i + 1) {
+                out.push(escaped);
+                i += 1;
+            }
+            quantified = false;
+        } else if b == b'+' && !in_class && quantified {
+            // A possessive marker: drop it, leaving a greedy quantifier.
+            quantified = false;
+        } else {
+            out.push(b);
+            quantified = match b {
+                b'[' if !in_class => {
+                    in_class = true;
+                    false
+                }
+                b']' if in_class => {
+                    in_class = false;
+                    false
+                }
+                b'?' | b'*' | b'+' => !in_class,
+                b'}' => !in_class && closes_repetition(bytes, i),
+                _ => false,
+            };
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| alternative.to_string())
+}
+
+/// Whether the `}` at `end` closes a repetition (`{m}`, `{m,}`, `{m,n}`).
+fn closes_repetition(bytes: &[u8], end: usize) -> bool {
+    let Some(open) = bytes[..end].iter().rposition(|&b| b == b'{') else {
+        return false;
+    };
+    if open > 0 && bytes[open - 1] == b'\\' {
+        return false;
+    }
+    let inner = &bytes[open + 1..end];
+    !inner.is_empty()
+        && inner
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b',' || *b == b' ')
+        && inner[0].is_ascii_digit()
+}
+
+/// Rewrites a tokeniser split pattern into an equivalent form that
+/// `fancy_regex` can match with a single delegated automaton search per piece.
+///
+/// The shipped patterns are one flat, ordered alternation whose leading
+/// alternatives are plain regex syntax; only the trailing `\s+(?!\S)`
+/// alternative needs `fancy_regex`'s backtracking VM at all. Because the
+/// alternation is flat, `fancy_regex` turns *every* alternative into its own VM
+/// branch, and every possessive quantifier inside one into an atomic group with
+/// its own delegated automaton search plus save/restore bookkeeping. A piece is
+/// only a handful of bytes, so that fixed cost is paid every few bytes of input.
+///
+/// Wrapping the leading run of plain alternatives in a single non-capturing
+/// group makes `fancy_regex` compile them into one `Delegate` instruction:
+/// one anchored `regex-automata` search per piece resolves the whole group
+/// internally, under the same leftmost-first semantics the VM's branch order
+/// gives, since `(?:A|B|C)|D` accepts exactly what `A|B|C|D` accepts.
+///
+/// Membership of the group is decided by the `regex` crate: an alternative
+/// joins it only if `regex` accepts it, which rules out look-around,
+/// back-references, `\G` and `\K` automatically. Possessive markers are dropped
+/// first, since they are what forces the atomic groups.
+///
+/// Returns `None` when there is nothing to rewrite. The caller must still check
+/// the result with [`splits_identically`] before using it.
+fn regroup_split_pattern(pattern: &str) -> Option<String> {
+    let alternatives = top_level_alternatives(pattern)?;
+    if alternatives.len() < 2 {
+        return None;
+    }
+
+    let mut plain = Vec::new();
+    for alternative in &alternatives {
+        let candidate = strip_possessive_markers(alternative);
+        if regex::Regex::new(&candidate).is_err() {
+            break;
+        }
+        plain.push(candidate);
+    }
+    if plain.len() < 2 {
+        return None;
+    }
+
+    let grouped = format!("(?:{})", plain.join("|"));
+    let rest = &alternatives[plain.len()..];
+    if rest.is_empty() {
+        Some(grouped)
+    } else {
+        Some(format!("{}|{}", grouped, rest.join("|")))
+    }
+}
+
+/// Checks that `candidate` splits text exactly like `original` over a corpus
+/// that covers every construct the shipped patterns use.
+///
+/// The rewrite drops possessive markers, which is not semantics-preserving for
+/// every pattern, so it is only adopted once it is seen to produce the very
+/// same piece stream as the pattern as written.
+fn splits_identically(original: &Regex, candidate: &Regex) -> bool {
+    // Letters, digits, an apostrophe, punctuation, every kind of ASCII
+    // whitespace and some non-ASCII, i.e. one character from each class the
+    // shipped patterns distinguish.
+    const ALPHABET: [&str; 12] = [
+        "a", "A", "0", "'", "!", "_", " ", "\n", "\r", "\t", "é", "中",
+    ];
+    const CRAFTED: [&str; 12] = [
+        "",
+        "hello world",
+        "It's a test, isn't it?",
+        "  leading and  double  spaces  ",
+        "trailing whitespace   ",
+        "line one\nline two\r\n\r\nline three",
+        "\n \n \t\t \n",
+        "1234567890 42 007",
+        "naïve café 中文 🙂",
+        "mixed123abc456",
+        "  ",
+        "a\u{00a0}b\u{2028}c",
+    ];
+
+    let agrees = |text: &str| -> bool {
+        let mut expected = original.find_iter(text);
+        let mut actual = candidate.find_iter(text);
+        loop {
+            match (expected.next(), actual.next()) {
+                (None, None) => return true,
+                (Some(Ok(a)), Some(Ok(b))) if a.start() == b.start() && a.end() == b.end() => {}
+                _ => return false,
+            }
+        }
+    };
+
+    if !CRAFTED.iter().all(|text| agrees(text)) {
+        return false;
+    }
+    // Every string of length up to three over the alphabet above.
+    let mut text = String::new();
+    for a in ALPHABET {
+        if !agrees(a) {
+            return false;
+        }
+        for b in ALPHABET {
+            text.clear();
+            text.push_str(a);
+            text.push_str(b);
+            if !agrees(&text) {
+                return false;
+            }
+            let prefix_len = text.len();
+            for c in ALPHABET {
+                text.truncate(prefix_len);
+                text.push_str(c);
+                if !agrees(&text) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 struct FakeThreadId(NonZeroU64);
 
 fn hash_current_thread() -> usize {
@@ -683,13 +900,25 @@ impl CoreBPE {
         let mut sorted_token_bytes: Vec<Vec<u8>> = encoder.keys().cloned().collect();
         sorted_token_bytes.sort();
 
+        // Split on an equivalent, delegatable form of the pattern when there is one (see
+        // `regroup_split_pattern`). The pattern as written is compiled first, both so an invalid
+        // pattern is still rejected here and so the rewrite can be checked against it; anything
+        // that does not split identically falls back to the pattern verbatim.
+        let as_written = Regex::new(pattern)?;
+        let split_pattern = regroup_split_pattern(pattern)
+            .and_then(|candidate| {
+                let compiled = Regex::new(&candidate).ok()?;
+                splits_identically(&as_written, &compiled).then_some(candidate)
+            })
+            .unwrap_or_else(|| pattern.to_string());
+
         // Compile an independent regex per thread-local slot instead of cloning one. Cloning a
         // `fancy_regex::Regex` shares an `Arc<Prog>` whose regex-automata engines keep their scratch
         // in a single mutex-guarded `Pool`, so cloned slots contend on that pool's slow path during
         // multi-threaded batch encoding. Compiling per slot gives each thread its own pool (fast,
         // lock-free path), paying the compile cost once at construction rather than on the hot path.
         let regex_tls = (0..MAX_NUM_THREADS)
-            .map(|_| Regex::new(pattern))
+            .map(|_| Regex::new(&split_pattern))
             .collect::<Result<Vec<_>, _>>()?;
         let special_regex_tls = (0..MAX_NUM_THREADS)
             .map(|_| Regex::new(&special_pattern))
@@ -725,7 +954,77 @@ mod tests {
     use fancy_regex::Regex;
     use rustc_hash::FxHashMap as HashMap;
 
-    use crate::{Rank, byte_pair_split};
+    use crate::{
+        Rank, byte_pair_split, regroup_split_pattern, splits_identically, strip_possessive_markers,
+        top_level_alternatives,
+    };
+
+    const R50K: &str =
+        r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+    const CL100K: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s";
+    const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+    /// The shipped patterns must all be rewritten, and the rewrite must split
+    /// exactly like the pattern as written.
+    #[test]
+    fn test_shipped_patterns_are_regrouped_and_equivalent() {
+        for pattern in [R50K, CL100K, O200K] {
+            let candidate = regroup_split_pattern(pattern).expect("pattern should regroup");
+            assert!(candidate.starts_with("(?:"));
+            let as_written = Regex::new(pattern).unwrap();
+            let rewritten = Regex::new(&candidate).unwrap();
+            assert!(
+                splits_identically(&as_written, &rewritten),
+                "rewrite of {pattern} is not equivalent"
+            );
+        }
+    }
+
+    #[test]
+    fn test_possessive_markers_are_stripped() {
+        assert_eq!(strip_possessive_markers(r"\p{L}++"), r"\p{L}+");
+        assert_eq!(strip_possessive_markers(r"\p{N}{1,3}+"), r"\p{N}{1,3}");
+        assert_eq!(strip_possessive_markers(r"[^\r\n]?+a*+"), r"[^\r\n]?a*");
+        // A `+` that is not a possessive marker is left alone.
+        assert_eq!(strip_possessive_markers(r"a\++"), r"a\++");
+        assert_eq!(strip_possessive_markers(r"[+*?]+"), r"[+*?]+");
+        assert_eq!(strip_possessive_markers(r"a\}+"), r"a\}+");
+    }
+
+    #[test]
+    fn test_top_level_alternatives() {
+        assert_eq!(
+            top_level_alternatives("a|b|c").unwrap(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(
+            top_level_alternatives(r"(?:a|b)|[|]|\|").unwrap(),
+            vec!["(?:a|b)", "[|]", r"\|"]
+        );
+        assert!(top_level_alternatives("(a|b").is_none());
+    }
+
+    #[test]
+    fn test_regroup_declines_what_it_cannot_rewrite() {
+        // Nothing to group: the first alternative already needs the VM.
+        assert!(regroup_split_pattern(r"\s+(?!\S)|\s").is_none());
+        // Not an alternation at all.
+        assert!(regroup_split_pattern(r"\p{L}+").is_none());
+        // Unbalanced.
+        assert!(regroup_split_pattern(r"(a|b").is_none());
+    }
+
+    #[test]
+    fn test_inequivalent_rewrite_is_rejected() {
+        let as_written = Regex::new(CL100K).unwrap();
+        // Same shape, but the letter alternative no longer takes the optional
+        // leading character, so the pieces differ.
+        let broken = Regex::new(
+            r"(?:'(?i:[sdmt]|ll|ve|re)|\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+$|\s*[\r\n])|\s+(?!\S)|\s",
+        )
+        .unwrap();
+        assert!(!splits_identically(&as_written, &broken));
+    }
 
     fn setup_ranks() -> HashMap<Vec<u8>, Rank> {
         HashMap::from_iter([(b"ab".to_vec(), 0), (b"cd".to_vec(), 1)])
