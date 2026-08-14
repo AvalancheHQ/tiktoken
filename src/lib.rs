@@ -259,6 +259,295 @@ pub fn byte_pair_split<'a>(piece: &'a [u8], ranks: &HashMap<Vec<u8>, Rank>) -> V
 // The current implementation ends up doing a lot of hashing of bytes. In theory, this could be made
 // to be hashing of two-tuples of ints, which looks like it may also be a couple percent faster.
 
+// Splitting the text with the tokeniser pattern is by far the hottest part of encoding: it is
+// where ~85% of `encode`/`encode_ordinary` is spent. Both patterns tiktoken ships use possessive
+// quantifiers and the `\s+(?!\S)` lookahead, so `fancy_regex` cannot delegate them to an automaton
+// and instead runs them on its backtracking VM: one VM run per piece, each allocating a fresh
+// state and performing several anchored delegate searches. A piece is only a handful of bytes
+// long, so that cost is paid every few bytes of input.
+//
+// The alternation is however trivially decidable by hand for the pieces that dominate real text.
+// `fast_piece` below resolves the split for those directly from the bytes; every position it is
+// not certain about (in particular anything involving a non-ASCII byte or a `'`) falls back to
+// `fancy_regex`, which stays the source of truth. Unrecognised patterns never take the fast path.
+
+/// Which of the split patterns tiktoken ships an `Encoding` was built with, if any.
+///
+/// The fast path resolves the alternation by hand, so it is only enabled for patterns whose
+/// alternatives are known exactly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SplitPattern {
+    /// `'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s`
+    ///
+    /// Shipped for the GPT-2/GPT-3 family (`r50k_base`, `p50k_base`, `p50k_edit`, `gpt2`).
+    R50k,
+    /// `'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s`
+    ///
+    /// Shipped for the GPT-4 family (`cl100k_base`).
+    Cl100k,
+    /// Any other (user supplied) pattern: no fast path, `fancy_regex` decides every piece.
+    Other,
+}
+
+const R50K_PATTERN: &str =
+    r"'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s";
+const CL100K_PATTERN: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s";
+
+impl SplitPattern {
+    fn detect(pattern: &str) -> Self {
+        match pattern {
+            R50K_PATTERN => SplitPattern::R50k,
+            CL100K_PATTERN => SplitPattern::Cl100k,
+            _ => SplitPattern::Other,
+        }
+    }
+}
+
+/// The ASCII members of `\s`. Unicode `\s` also matches e.g. U+00A0, which is why every scan below
+/// bails out as soon as a non-ASCII byte could take part in the decision.
+#[inline(always)]
+fn is_ascii_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// True for ASCII bytes that are in `[^\s\p{L}\p{N}]`, i.e. the "symbol" class of the patterns.
+#[inline(always)]
+fn is_ascii_symbol(b: u8) -> bool {
+    b.is_ascii() && !is_ascii_space(b) && !b.is_ascii_alphanumeric()
+}
+
+/// End of the maximal run of ASCII letters starting at `i`, or `None` if a non-ASCII byte could
+/// extend the run (`\p{L}` is not limited to ASCII).
+#[inline]
+fn ascii_letter_run(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    if j < bytes.len() && !bytes[j].is_ascii() {
+        return None;
+    }
+    Some(j)
+}
+
+/// End of the run of at most `max` ASCII digits starting at `i`, or `None` if a non-ASCII byte
+/// could extend a run that has not hit `max` yet (`\p{N}` is not limited to ASCII).
+#[inline]
+fn ascii_digit_run(bytes: &[u8], i: usize, max: usize) -> Option<usize> {
+    let mut j = i;
+    while j < bytes.len() && j - i < max && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j - i < max && j < bytes.len() && !bytes[j].is_ascii() {
+        return None;
+    }
+    Some(j)
+}
+
+/// End of `[^\s\p{L}\p{N}]++` (plus `[\r\n]*+` when `trailing_newlines`) starting at `i`, or
+/// `None` if a non-ASCII byte could belong to the symbol run.
+#[inline]
+fn ascii_symbol_run(bytes: &[u8], i: usize, trailing_newlines: bool) -> Option<usize> {
+    let mut j = i;
+    while j < bytes.len() && is_ascii_symbol(bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && !bytes[j].is_ascii() {
+        return None;
+    }
+    if trailing_newlines {
+        while j < bytes.len() && matches!(bytes[j], b'\r' | b'\n') {
+            j += 1;
+        }
+    }
+    Some(j)
+}
+
+/// Resolves the whitespace alternatives at `i`, where the earlier alternatives are known to have
+/// failed. `newline_alternative` selects cl100k's extra `\s*[\r\n]` alternative.
+///
+/// `\s++$` takes a run that ends the text, `\s*[\r\n]` a run up to its last line break,
+/// `\s+(?!\S)` a run of two or more characters minus its last one (`\s+` is greedy, so the only
+/// way the lookahead can hold is by giving that last character back), and `\s` a single character.
+#[inline]
+fn ascii_whitespace_piece(bytes: &[u8], i: usize, newline_alternative: bool) -> Option<usize> {
+    let mut end = i;
+    while end < bytes.len() && bytes[end].is_ascii() && is_ascii_space(bytes[end]) {
+        end += 1;
+    }
+    if end < bytes.len() && !bytes[end].is_ascii() {
+        // The run may continue with Unicode whitespace, and `(?!\S)` looks at what follows it.
+        return None;
+    }
+    if end == bytes.len() {
+        return Some(end); // `\s++$`
+    }
+    if newline_alternative
+        && let Some(p) = bytes[i..end]
+            .iter()
+            .rposition(|&c| c == b'\r' || c == b'\n')
+    {
+        return Some(i + p + 1); // `\s*[\r\n]`
+    }
+    if end - i >= 2 {
+        return Some(end - 1); // `\s+(?!\S)`
+    }
+    Some(i + 1) // `\s`
+}
+
+/// Resolves the piece starting at byte `i` for one of the shipped patterns, or returns `None` when
+/// the decision is left to `fancy_regex`.
+///
+/// The alternatives are tried in the pattern's own order, so the result is the leftmost-first match
+/// the regex engine would have produced.
+fn fast_piece(pattern: SplitPattern, bytes: &[u8], i: usize) -> Option<usize> {
+    let b = *bytes.get(i)?;
+    if !b.is_ascii() || b == b'\'' {
+        // A leading `'` may start the contraction alternative; a non-ASCII byte may belong to any
+        // of the Unicode classes. Both are rare, so let `fancy_regex` decide.
+        return None;
+    }
+    match pattern {
+        SplitPattern::Other => None,
+        // `'(?i:...)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|...`
+        SplitPattern::Cl100k => {
+            if b.is_ascii_alphabetic() {
+                return ascii_letter_run(bytes, i);
+            }
+            if !b.is_ascii_digit() && b != b'\r' && b != b'\n' {
+                // `b` is in `[^\r\n\p{L}\p{N}]`, so the possessive `?+` consumes it and the
+                // alternative then stands or falls with a letter following it.
+                match bytes.get(i + 1) {
+                    Some(&n) if !n.is_ascii() => return None,
+                    Some(&n) if n.is_ascii_alphabetic() => return ascii_letter_run(bytes, i + 1),
+                    _ => {}
+                }
+            }
+            if b.is_ascii_digit() {
+                return ascii_digit_run(bytes, i, 3);
+            }
+            if is_ascii_symbol(b) {
+                return ascii_symbol_run(bytes, i, true);
+            }
+            if b == b' '
+                && let Some(&n) = bytes.get(i + 1)
+            {
+                if !n.is_ascii() {
+                    return None;
+                }
+                if is_ascii_symbol(n) {
+                    return ascii_symbol_run(bytes, i + 1, true);
+                }
+            }
+            ascii_whitespace_piece(bytes, i, true)
+        }
+        // `'(?:...)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s`
+        SplitPattern::R50k => {
+            if b.is_ascii_alphabetic() {
+                return ascii_letter_run(bytes, i);
+            }
+            if b.is_ascii_digit() {
+                return ascii_digit_run(bytes, i, usize::MAX);
+            }
+            if is_ascii_symbol(b) {
+                return ascii_symbol_run(bytes, i, false);
+            }
+            if b == b' '
+                && let Some(&n) = bytes.get(i + 1)
+            {
+                // Only a space can be absorbed by the letter/number/symbol alternatives here.
+                if !n.is_ascii() {
+                    return None;
+                }
+                if n.is_ascii_alphabetic() {
+                    return ascii_letter_run(bytes, i + 1);
+                }
+                if n.is_ascii_digit() {
+                    return ascii_digit_run(bytes, i + 1, usize::MAX);
+                }
+                if is_ascii_symbol(n) {
+                    return ascii_symbol_run(bytes, i + 1, false);
+                }
+            }
+            ascii_whitespace_piece(bytes, i, false)
+        }
+    }
+}
+
+/// Iterator over the byte ranges of the tokeniser split pieces of `text`.
+///
+/// Pieces the fast path is sure about are resolved from the bytes; everything else is handed to
+/// `fancy_regex`, driven exactly like its own `find_iter` (which is what this replaces).
+struct Pieces<'a> {
+    pattern: SplitPattern,
+    regex: &'a Regex,
+    text: &'a str,
+    pos: usize,
+    last_match: Option<usize>,
+    done: bool,
+}
+
+impl<'a> Pieces<'a> {
+    fn new(pattern: SplitPattern, regex: &'a Regex, text: &'a str) -> Self {
+        Pieces {
+            pattern,
+            regex,
+            text,
+            pos: 0,
+            last_match: None,
+            done: false,
+        }
+    }
+}
+
+impl Iterator for Pieces<'_> {
+    type Item = Result<(usize, usize), fancy_regex::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.text.as_bytes();
+        loop {
+            if self.done || self.pos > bytes.len() {
+                return None;
+            }
+            if self.pos < bytes.len()
+                && let Some(end) = fast_piece(self.pattern, bytes, self.pos)
+            {
+                let range = (self.pos, end);
+                self.pos = end;
+                self.last_match = Some(end);
+                return Some(Ok(range));
+            }
+            let mat = match self.regex.find_from_pos(self.text, self.pos) {
+                Ok(Some(mat)) => mat,
+                Ok(None) => {
+                    self.done = true;
+                    return None;
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            };
+            let (start, end) = (mat.start(), mat.end());
+            if start == end {
+                // Same rule as `fancy_regex::Matches`: never return an empty match right after a
+                // match, and always make progress.
+                self.pos = end + 1;
+                while self.pos < bytes.len() && !self.text.is_char_boundary(self.pos) {
+                    self.pos += 1;
+                }
+                if self.last_match == Some(end) {
+                    continue;
+                }
+            } else {
+                self.pos = end;
+            }
+            self.last_match = Some(end);
+            return Some(Ok((start, end)));
+        }
+    }
+}
+
 struct FakeThreadId(NonZeroU64);
 
 fn hash_current_thread() -> usize {
@@ -329,6 +618,9 @@ pub struct CoreBPE {
     // consumer of this and is dominated by per-token lookups, so replacing the
     // hash lookup with a direct index is a measurable win.
     decoder_flat: Vec<Vec<u8>>,
+    // Which shipped split pattern this tokeniser was built with (if any). Recognised patterns let
+    // the split resolve its common pieces without running `fancy_regex`'s backtracking VM.
+    split_pattern: SplitPattern,
     regex_tls: Vec<Regex>,
     special_regex_tls: Vec<Regex>,
     sorted_token_bytes: Vec<Vec<u8>>,
@@ -375,17 +667,39 @@ impl CoreBPE {
         Ok(ret)
     }
 
+    /// Encodes one split piece, returning how many tokens it produced.
+    #[inline]
+    fn encode_piece(&self, piece: &[u8], ret: &mut Vec<Rank>) -> usize {
+        match self.encoder.get(piece) {
+            Some(token) => {
+                ret.push(*token);
+                1
+            }
+            None => {
+                let tokens = byte_pair_encode(piece, &self.encoder);
+                let len = tokens.len();
+                ret.extend(&tokens);
+                len
+            }
+        }
+    }
+
+    fn pieces<'a>(&'a self, text: &'a str) -> Pieces<'a> {
+        Pieces::new(self.split_pattern, self._get_tl_regex(), text)
+    }
+
     pub fn encode_ordinary(&self, text: &str) -> Vec<Rank> {
         // This is the core of the encoding logic; the other functions in here
         // just make things complicated :-)
-        let regex = self._get_tl_regex();
+        let bytes = text.as_bytes();
         let mut ret = vec![];
-        for mat in regex.find_iter(text) {
-            let piece = mat.unwrap().as_str().as_bytes();
-            match self.encoder.get(piece) {
-                Some(token) => ret.push(*token),
-                None => ret.extend(&byte_pair_encode(piece, &self.encoder)),
-            }
+        for piece in self.pieces(text) {
+            let (start, end) = match piece {
+                Ok(range) => range,
+                // `find_iter` used to `unwrap()` here, so keep panicking on regex errors.
+                Err(e) => panic!("Regex error while tokenizing: {e}"),
+            };
+            self.encode_piece(&bytes[start..end], &mut ret);
         }
         ret
     }
@@ -420,9 +734,11 @@ impl CoreBPE {
             let end = next_special.map_or(text.len(), |m| m.start());
 
             // Okay, here we go, compare this logic to encode_ordinary
-            for mat_res in regex.find_iter(&text[start..end]) {
-                let mat = match mat_res {
-                    Ok(m) => m,
+            let chunk = &text[start..end];
+            let chunk_bytes = chunk.as_bytes();
+            for piece_res in Pieces::new(self.split_pattern, regex, chunk) {
+                let (piece_start, piece_end) = match piece_res {
+                    Ok(range) => range,
                     Err(e) => {
                         return Err(EncodeError {
                             message: format!("Regex error while tokenizing: {e}"),
@@ -430,15 +746,8 @@ impl CoreBPE {
                     }
                 };
 
-                let piece = mat.as_str().as_bytes();
-                if let Some(token) = self.encoder.get(piece) {
-                    last_piece_token_len = 1;
-                    ret.push(*token);
-                    continue;
-                }
-                let tokens = byte_pair_encode(piece, &self.encoder);
-                last_piece_token_len = tokens.len();
-                ret.extend(&tokens);
+                last_piece_token_len =
+                    self.encode_piece(&chunk_bytes[piece_start..piece_end], &mut ret);
             }
 
             match next_special {
@@ -701,6 +1010,7 @@ impl CoreBPE {
             decoder,
             special_tokens_decoder,
             decoder_flat,
+            split_pattern: SplitPattern::detect(pattern),
             regex_tls,
             special_regex_tls,
             sorted_token_bytes,
@@ -743,5 +1053,114 @@ mod tests {
         let ranks = setup_ranks();
         let res = byte_pair_split(b"abab", &ranks);
         assert_eq!(res, vec![b"ab", b"ab"]);
+    }
+
+    /// The fast split path must yield exactly the pieces `fancy_regex` yields.
+    fn assert_same_pieces(pattern: crate::SplitPattern, regex: &Regex, text: &str) {
+        use crate::{Pieces, SplitPattern};
+
+        assert_ne!(pattern, SplitPattern::Other, "pattern not recognised");
+
+        let expected: Vec<&str> = regex.find_iter(text).map(|m| m.unwrap().as_str()).collect();
+        let actual: Vec<&str> = Pieces::new(pattern, regex, text)
+            .map(|r| {
+                let (start, end) = r.unwrap();
+                &text[start..end]
+            })
+            .collect();
+        assert_eq!(actual, expected, "pieces differ for {text:?}");
+    }
+
+    const PATTERNS: [&str; 2] = [crate::R50K_PATTERN, crate::CL100K_PATTERN];
+
+    /// Compiles each shipped pattern once, so the differential tests stay cheap.
+    fn compiled_patterns() -> Vec<(crate::SplitPattern, Regex)> {
+        PATTERNS
+            .iter()
+            .map(|p| (crate::SplitPattern::detect(p), Regex::new(p).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn test_fast_split_matches_regex_on_samples() {
+        let samples = [
+            "",
+            " ",
+            "  ",
+            "   \n\n  ",
+            "\n",
+            "\r\n\r\n",
+            "The quick brown fox jumps over the lazy dog.",
+            "hello   world\n\n\n  foo\tbar\t\t",
+            "don't stop, it's 'S 'T 'll 've 're 'd 'x '",
+            "1 12 123 1234 12345 007",
+            "a1b2c3 A1B2 x_y-z",
+            "trailing spaces   ",
+            "naïve café 漢字テスト 😀😀 emoji",
+            "a\u{a0}b\u{3000}c\u{301}d",
+            "٣٤٥ ⅧⅨ ʼquote’s",
+            "\"quoted\" (parens) [brackets] {braces}",
+            "tabs\tand\nnewlines\r\nmixed \n \n",
+            "-- ---> !!! ???\n",
+        ];
+        for (pattern, regex) in compiled_patterns() {
+            for text in samples {
+                assert_same_pieces(pattern, &regex, text);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_split_matches_regex_exhaustively() {
+        // Every string of length <= 3 over an alphabet covering each construct of the patterns.
+        let alphabet = [
+            "a", "Z", "1", " ", "\t", "\n", "\r", "'", ".", "é", "\u{a0}", "\u{301}", "٣",
+        ];
+        for (pattern, regex) in compiled_patterns() {
+            for a in alphabet {
+                assert_same_pieces(pattern, &regex, a);
+                for b in alphabet {
+                    let two = format!("{a}{b}");
+                    assert_same_pieces(pattern, &regex, &two);
+                    for c in alphabet {
+                        assert_same_pieces(pattern, &regex, &format!("{two}{c}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_split_matches_regex_on_random_strings() {
+        // Cheap deterministic PRNG, so the test needs no dev-dependency.
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet = [
+            "a", "b", "Z", "1", "9", " ", "  ", "\t", "\n", "\r\n", "'", ".", "/", "-", "é", "漢",
+            "😀", "\u{a0}", "\u{301}", "٣", "Ⅷ", "ʼ", "’",
+        ];
+        for (pattern, regex) in compiled_patterns() {
+            for _ in 0..3000 {
+                let len = (next() % 12) as usize;
+                let mut text = String::new();
+                for _ in 0..len {
+                    text.push_str(alphabet[(next() % alphabet.len() as u64) as usize]);
+                }
+                assert_same_pieces(pattern, &regex, &text);
+            }
+        }
+    }
+
+    #[test]
+    fn test_unknown_pattern_has_no_fast_path() {
+        use crate::{SplitPattern, fast_piece};
+
+        assert_eq!(SplitPattern::detect(r"\w+|\s+"), SplitPattern::Other);
+        assert_eq!(fast_piece(SplitPattern::Other, b"word", 0), None);
     }
 }
